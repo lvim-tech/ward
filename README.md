@@ -51,6 +51,29 @@ appears only when there is something to ask: a key with no passphrase never summ
 --frontend tty|gui   force a front-end instead of choosing by what is reachable
 ```
 
+## Keys
+
+In the window:
+
+| | |
+|---|---|
+| `Enter` | accept |
+| `Esc` | cancel |
+| `Ctrl-U` | clear the field |
+| `Ctrl-V` | paste from the clipboard |
+| `Ctrl-R` | show the passphrase / hide it again |
+
+The shortcuts follow the physical key, so they work with any keyboard layout active —
+`Ctrl` and the `V` key paste even when the layout would type `м` there. Holding `Ctrl`
+never types a character into the field.
+
+A paste is all or nothing. It goes in only if it is one line of text that fits; one
+trailing newline is dropped, anything else is refused with a line saying why, and what was
+already typed stays as it was. Shown, the field still says how many characters it holds:
+a letter from the other layout can look the same as the right one.
+
+In a terminal, paste with the terminal's own paste; `Ctrl-R` is not there yet.
+
 ## How it works
 
 **The protocol.** gpg-agent talks to a pinentry over Assuan on stdin/stdout —
@@ -88,6 +111,13 @@ Wayland gives an ordinary client no keyboard grab, so the X11 `XGrabKeyboard` be
 other pinentries — locking every keypress to the prompt — cannot be reproduced here. That
 is stated plainly rather than implied away: ward asks for the passphrase; it does not
 promise no other window can read the keyboard while it is open.
+
+Pasting goes through the clipboard, and the clipboard is not ward's to protect: whatever
+put the passphrase there, and any clipboard manager keeping a history, still holds it.
+ward reads it through `wl-paste` (or `xclip` on X11) into its locked buffer rather than
+through a clipboard library, because those hand the text back as an ordinary string that
+is never wiped. Shown, the passphrase is drawn straight from that buffer, and the glyphs
+drawn for it are zeroed rather than cached.
 
 ## Licence
 

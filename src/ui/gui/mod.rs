@@ -19,6 +19,7 @@
 //! make is narrower and worth stating exactly: the ASSEMBLED passphrase exists only in the
 //! locked buffer.
 
+mod clipboard;
 mod font;
 
 use std::num::NonZeroU32;
@@ -29,7 +30,7 @@ use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::platform::pump_events::EventLoopExtPumpEvents;
 use winit::window::{Window, WindowLevel};
 
@@ -46,6 +47,9 @@ const FONT_PX: f32 = 15.0;
 const PAD: i32 = 20;
 const MIN_WIDTH: u32 = 420;
 const MAX_WIDTH: u32 = 760;
+
+const PIN_HINT: &str =
+    "enter  accept     esc  cancel     ctrl-u  clear     ctrl-v  paste     ctrl-r  show";
 
 pub struct GuiFrontend {
     events: EventLoop<()>,
@@ -117,6 +121,12 @@ struct App<'a> {
     repeat_buf: Option<Secret>,
     on_repeat: bool,
     note: Option<String>,
+    /// Ctrl is held. Tracked from `ModifiersChanged` because the shortcuts are matched on
+    /// the physical key, and the key event itself does not say what is held with it.
+    ctrl: bool,
+    /// The field shows the passphrase instead of a mark per character. Per prompt, never
+    /// carried over: the retry after a wrong passphrase starts masked again.
+    reveal: bool,
 
     window: Option<Rc<Window>>,
     surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
@@ -160,6 +170,9 @@ impl App<'_> {
         for (text, size, _) in &lines {
             w = w.max(self.text.width(text, *size) + PAD * 2);
         }
+        // The hint line too: it grew with paste and show, and a window sized only by the
+        // prompt's own text cut the last of the keys off at the right edge.
+        w = w.max(self.text.width(self.hint(), small * 0.8) + PAD * 2);
         let w = (w as u32).clamp(MIN_WIDTH, MAX_WIDTH);
 
         let mut h = PAD;
@@ -173,6 +186,16 @@ impl App<'_> {
         // The hint line and the breathing room around it.
         h += (small * 2.2) as i32 + PAD;
         (w, h.max(96) as u32)
+    }
+
+    fn hint(&self) -> &'static str {
+        match self.ask {
+            Ask::Confirm { one_button: true } => "enter  dismiss",
+            Ask::Confirm { one_button: false } => {
+                "enter  accept        n  decline        esc  cancel"
+            }
+            Ask::Pin => PIN_HINT,
+        }
     }
 
     fn entered(&self) -> usize {
@@ -206,6 +229,35 @@ impl App<'_> {
             }
         } else if let Some(b) = self.secret.as_deref_mut() {
             b.pop_char();
+        }
+    }
+
+    /// Ctrl-V. Into whichever field is being typed in, after what is already there, and
+    /// all of it or none: `clipboard::paste_into` takes back a paste it refuses.
+    fn paste(&mut self) {
+        if !matches!(self.ask, Ask::Pin) {
+            return;
+        }
+        let target = if self.on_repeat {
+            self.repeat_buf.as_mut()
+        } else {
+            self.secret.as_deref_mut()
+        };
+        let Some(buf) = target else { return };
+        let refused = clipboard::paste_into(buf).err();
+        // A note left by a refused paste goes once the next one works; the "do not match"
+        // note is left alone, it is still true until the confirmation is retyped.
+        let note = refused.map(|r| r.message());
+        let was_paste_note = self
+            .note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("nothing pasted"));
+        if note.is_some() || was_paste_note {
+            let before = self.note.is_some();
+            self.note = note;
+            if before != self.note.is_some() {
+                self.resize_to_content();
+            }
         }
     }
 
@@ -283,6 +335,7 @@ impl App<'_> {
         // into `self` through it is the one thing this layout cannot do.
         let entered = self.entered();
         let lines = self.lines();
+        let hint = self.hint();
         let (Some(win), Some(surface)) = (self.window.as_ref(), self.surface.as_mut()) else {
             return;
         };
@@ -354,11 +407,34 @@ impl App<'_> {
             // bytes draws two marks for one Cyrillic keypress, and a passphrase typed in the
             // wrong keyboard layout then looks exactly like a right one. That silence is why
             // this program exists.
-            let dots: String = std::iter::repeat_n('•', entered.min(80)).collect();
-            self.text
-                .draw(&mut buf, stride, height, fx + 8, y, &dots, small, t.fg);
+            //
+            // Shown, it is the passphrase itself — borrowed from the locked buffer, never
+            // copied into a string — and the count stays beside it, since a look-alike
+            // letter from the other layout reads the same either way.
+            let shown = if self.reveal {
+                let held = if self.on_repeat {
+                    self.repeat_buf.as_ref()
+                } else {
+                    self.secret.as_deref()
+                };
+                held.and_then(|b| std::str::from_utf8(b.as_bytes()).ok())
+            } else {
+                None
+            };
+            if let Some(s) = shown {
+                self.text
+                    .draw_secret(&mut buf, stride, height, fx + 8, y, s, small, t.fg, fw - 16);
+            } else {
+                let dots: String = std::iter::repeat_n('•', entered.min(80)).collect();
+                self.text
+                    .draw(&mut buf, stride, height, fx + 8, y, &dots, small, t.fg);
+            }
 
-            let count = format!("{entered} characters");
+            let count = if self.reveal {
+                format!("{entered} characters · shown")
+            } else {
+                format!("{entered} characters")
+            };
             let cw = self.text.width(&count, small * 0.8);
             self.text.draw(
                 &mut buf,
@@ -372,13 +448,6 @@ impl App<'_> {
             );
         }
 
-        let hint = match self.ask {
-            Ask::Confirm { one_button: true } => "enter  dismiss",
-            Ask::Confirm { one_button: false } => {
-                "enter  accept        n  decline        esc  cancel"
-            }
-            Ask::Pin => "enter  accept        esc  cancel        ctrl-u  clear",
-        };
         self.text.draw(
             &mut buf,
             stride,
@@ -471,8 +540,27 @@ impl ApplicationHandler for App<'_> {
                 self.outcome = Some(Outcome::Cancelled);
             }
             WindowEvent::RedrawRequested => self.draw(),
+            WindowEvent::ModifiersChanged(m) => self.ctrl = m.state().control_key(),
             WindowEvent::KeyboardInput { event, .. } => {
                 if event.state != ElementState::Pressed {
+                    return;
+                }
+                // Shortcuts by the PHYSICAL key. With a Cyrillic layout active, Ctrl and the V
+                // key produce "м", not a control character, and the logical key says "м"
+                // too — so Ctrl-V would type a letter into the passphrase instead of
+                // pasting. Held Ctrl never types anything, whatever the key turns out to be.
+                if self.ctrl {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        match code {
+                            KeyCode::KeyU => self.clear_entry(),
+                            KeyCode::KeyV => self.paste(),
+                            KeyCode::KeyR => self.reveal = !self.reveal,
+                            _ => {}
+                        }
+                    }
+                    if let Some(w) = self.window.as_ref() {
+                        w.request_redraw();
+                    }
                     return;
                 }
                 match event.logical_key.as_ref() {
@@ -551,6 +639,8 @@ impl Frontend for GuiFrontend {
             repeat_buf,
             on_repeat: false,
             note: None,
+            ctrl: false,
+            reveal: false,
             window: None,
             surface: None,
             outcome: None,
@@ -578,6 +668,8 @@ impl Frontend for GuiFrontend {
             repeat_buf: None,
             on_repeat: false,
             note: None,
+            ctrl: false,
+            reveal: false,
             window: None,
             surface: None,
             outcome: None,

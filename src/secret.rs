@@ -177,6 +177,21 @@ impl Secret {
         diff == 0
     }
 
+    /// Cuts the buffer back to `len` bytes, zeroing what is cut.
+    ///
+    /// This is how a paste is taken back: the clipboard is read straight into the buffer,
+    /// and only once all of it is there can it be judged — a second line, a control
+    /// character, bytes that are not UTF-8. Undoing by `pop_char` would trust the very bytes
+    /// under suspicion to say where their characters begin.
+    pub fn truncate(&mut self, len: usize) {
+        if len >= self.len {
+            return;
+        }
+        // SAFETY: `len < self.len <= cap`, so the range lies inside the mapping.
+        wipe(unsafe { self.ptr.add(len) }, self.len - len);
+        self.len = len;
+    }
+
     /// Wipes the contents without releasing the buffer. Used between retry attempts: the
     /// agent re-runs GETPIN after a wrong passphrase, and the previous one must not survive
     /// into the next prompt.
@@ -200,6 +215,13 @@ fn wipe(p: *mut u8, n: usize) {
         unsafe { ptr::write_volatile(p.add(i), 0) };
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+/// Zeroes a scratch buffer that held passphrase bytes on their way somewhere else — the
+/// chunk a paste is read through, the bitmap of a glyph drawn while the field is shown.
+#[cfg(feature = "gui")]
+pub(crate) fn wipe_bytes(b: &mut [u8]) {
+    wipe(b.as_mut_ptr(), b.len());
 }
 
 impl Drop for Secret {
@@ -285,6 +307,20 @@ mod tests {
         let mut b = Secret::with_capacity(512).unwrap();
         b.push(&[b'a'; 257]);
         assert!(!a.eq_constant_time(&b));
+    }
+
+    #[test]
+    fn truncate_cuts_back_and_zeroes_the_tail() {
+        let mut s = Secret::with_capacity(16).unwrap();
+        s.push("аб".as_bytes());
+        s.push(b"xyz");
+        s.truncate(4);
+        assert_eq!(s.as_bytes(), "аб".as_bytes());
+        // SAFETY: still mapped; the bytes past `len` are what was cut.
+        let tail = unsafe { std::slice::from_raw_parts(s.ptr.add(4), 3) };
+        assert!(tail.iter().all(|&b| b == 0), "truncate left bytes behind");
+        s.truncate(10); // past the end: nothing to do
+        assert_eq!(s.len(), 4);
     }
 
     #[test]

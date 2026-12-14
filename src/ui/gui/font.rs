@@ -11,6 +11,8 @@ use std::collections::HashMap;
 
 use fontdue::{Font, FontSettings};
 
+use crate::secret::wipe_bytes;
+
 /// The whole face, unsubsetted.
 ///
 /// Around 750 KB, where a Latin-plus-Cyrillic subset would be closer to 250 KB. Subsetting
@@ -96,6 +98,67 @@ impl Text {
             pen += m.advance_width.round() as i32;
         }
         pen
+    }
+
+    /// Draws the passphrase itself, for the moment it is shown, clipped to `max_w` pixels.
+    ///
+    /// Not through `draw`: its cache would keep a bitmap of every character of the
+    /// passphrase on the heap for the life of the process — the set of letters it is made
+    /// of, unwiped, outliving the prompt. Here each glyph is rasterised, drawn and zeroed.
+    /// When the text is wider than the field it is the END that is shown, behind a `…`,
+    /// because the end is where the typing is.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_secret(
+        &mut self,
+        buf: &mut [u32],
+        stride: usize,
+        height: usize,
+        x: i32,
+        y: i32,
+        s: &str,
+        px: f32,
+        colour: u32,
+        max_w: i32,
+    ) {
+        // Widths from the metrics alone, which rasterise nothing.
+        let advance = |font: &Font, ch: char| font.metrics(ch, px).advance_width.round() as i32;
+        let total: i32 = s.chars().map(|c| advance(&self.font, c)).sum();
+        let mut from = 0;
+        let mut x = x;
+        if total > max_w {
+            let ell = self.draw(buf, stride, height, x, y, "…", px, colour) - x;
+            let mut w = total;
+            for (i, c) in s.char_indices() {
+                if w <= max_w - ell {
+                    from = i;
+                    break;
+                }
+                w -= advance(&self.font, c);
+                from = i + c.len_utf8();
+            }
+            x += ell;
+        }
+        let mut pen = x;
+        for ch in s[from..].chars() {
+            let (m, mut bitmap) = self.font.rasterize(ch, px);
+            for row in 0..m.height {
+                let py = y - m.height as i32 - m.ymin + row as i32;
+                if py < 0 || py as usize >= height {
+                    continue;
+                }
+                for col in 0..m.width {
+                    let pxx = pen + m.xmin + col as i32;
+                    let a = bitmap[row * m.width + col] as u32;
+                    if pxx < 0 || pxx as usize >= stride || a == 0 {
+                        continue;
+                    }
+                    let idx = py as usize * stride + pxx as usize;
+                    buf[idx] = blend(buf[idx], colour, a);
+                }
+            }
+            wipe_bytes(&mut bitmap);
+            pen += m.advance_width.round() as i32;
+        }
     }
 }
 
