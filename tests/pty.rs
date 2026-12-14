@@ -46,15 +46,11 @@ fn open_pty() -> Pty {
     }
 }
 
-fn ward_bin() -> String {
-    // The integration test binary sits beside the program it tests.
-    let mut p = std::env::current_exe().unwrap();
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.push("ward");
-    p.to_string_lossy().into_owned()
+fn ward_bin() -> &'static str {
+    // Named by cargo, not found by walking up from this test's own path: since cargo 1.100
+    // test binaries are built under a separate build directory, the walk stopped landing
+    // beside `ward`, and every test here failed with "No such file or directory".
+    env!("CARGO_BIN_EXE_ward")
 }
 
 /// Runs one GETPIN conversation: feeds the given keystrokes, returns the protocol replies.
